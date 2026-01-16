@@ -77,6 +77,7 @@ final class PhotoBackupViewModel: ObservableObject {
 
     struct LogLine: Identifiable {
         let id = UUID()
+        let timestamp: Date
         let text: String
     }
 
@@ -1253,7 +1254,7 @@ final class PhotoBackupViewModel: ObservableObject {
     private func appendLog(_ line: String) {
         let maxBufferLines = 10_000
         let trimBatch = 500
-        logBuffer.append(LogLine(text: line))
+        logBuffer.append(LogLine(timestamp: Date(), text: line))
         if logBuffer.count > (maxBufferLines + trimBatch) {
             logBuffer.removeFirst(logBuffer.count - maxBufferLines)
         }

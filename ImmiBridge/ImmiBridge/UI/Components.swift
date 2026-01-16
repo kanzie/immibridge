@@ -187,12 +187,19 @@ struct LogConsoleView: View {
     let lines: [PhotoBackupViewModel.LogLine]
     let isActive: Bool
 
+    private static let timeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 4) {
                     ForEach(lines) { line in
-                        Text(line.text)
+                        let timestamp = Self.timeFormatter.string(from: line.timestamp)
+                        Text("[\(timestamp)] \(line.text)")
                             .font(DesignSystem.Typography.captionMono)
                             .foregroundStyle(DesignSystem.Colors.textPrimary.opacity(0.9))
                             .frame(maxWidth: .infinity, alignment: .leading)

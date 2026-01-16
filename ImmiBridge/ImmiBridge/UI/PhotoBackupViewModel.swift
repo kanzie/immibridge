@@ -313,7 +313,12 @@ final class PhotoBackupViewModel: ObservableObject {
         rows.reserveCapacity(collections.count)
         collections.enumerateObjects { collection, _, _ in
             let title = collection.localizedTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let albumTitle = (title?.isEmpty == false) ? title! : "Untitled Album"
+            let albumTitle: String
+            if let title, !title.isEmpty {
+                albumTitle = title
+            } else {
+                albumTitle = "Untitled Album"
+            }
             let count = collection.estimatedAssetCount
             rows.append(AlbumRow(localIdentifier: collection.localIdentifier, title: albumTitle, estimatedCount: max(0, count)))
         }

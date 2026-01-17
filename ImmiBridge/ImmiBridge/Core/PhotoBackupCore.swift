@@ -234,6 +234,7 @@ public struct ImmichUploadOptions: Sendable {
     public var skipHash: Bool
     public var uploadConcurrency: Int
     public var hashConcurrency: Int
+    public var bulkCheckConcurrency: Int
     public var bulkCheckBatchSize: Int
     public var existBatchSize: Int
     public var maxInFlight: Int
@@ -254,6 +255,7 @@ public struct ImmichUploadOptions: Sendable {
         skipHash: Bool = false,
         uploadConcurrency: Int = max(1, ProcessInfo.processInfo.activeProcessorCount - 1),
         hashConcurrency: Int = max(1, ProcessInfo.processInfo.activeProcessorCount - 1),
+        bulkCheckConcurrency: Int = 3,
         bulkCheckBatchSize: Int = 5_000,
         existBatchSize: Int = 5_000,
         maxInFlight: Int? = nil,
@@ -270,6 +272,7 @@ public struct ImmichUploadOptions: Sendable {
         self.skipHash = skipHash
         self.uploadConcurrency = max(1, uploadConcurrency)
         self.hashConcurrency = max(1, hashConcurrency)
+        self.bulkCheckConcurrency = max(1, bulkCheckConcurrency)
         self.bulkCheckBatchSize = max(1, bulkCheckBatchSize)
         self.existBatchSize = max(1, existBatchSize)
         self.maxInFlight = maxInFlight ?? max(8, self.uploadConcurrency * 4)
@@ -2704,10 +2707,12 @@ private final class ImmichUploadPipeline {
     private let hashQueue = DispatchQueue(label: "immich-pipeline-hash", qos: .userInitiated, attributes: .concurrent)
     private let networkQueue = DispatchQueue(label: "immich-pipeline-network", qos: .userInitiated)
     private let uploadQueue = DispatchQueue(label: "immich-pipeline-upload", qos: .userInitiated, attributes: .concurrent)
+    private let bulkCheckQueue = DispatchQueue(label: "immich-pipeline-bulkcheck", qos: .userInitiated, attributes: .concurrent)
 
     private let inFlightLimiter: DispatchSemaphore
     private let hashLimiter: DispatchSemaphore
     private let uploadLimiter: DispatchSemaphore
+    private let bulkCheckLimiter: DispatchSemaphore
     private let group = DispatchGroup()
 
     private var existingDeviceAssetIds: Set<String> = []
@@ -2727,7 +2732,7 @@ private final class ImmichUploadPipeline {
 
     private var pendingBulkCheckById: [String: (work: WorkItem, sha1: String)] = [:]
     private var pendingBulkCheckFIFO: [String] = []
-    private var bulkCheckInProgress: Bool = false
+    private var activeBulkCheckCount: Int = 0
     private let bulkCheckFlushDelaySeconds: TimeInterval = 1.0
     private var bulkCheckFlushTimer: DispatchSourceTimer?
 
@@ -2746,6 +2751,7 @@ private final class ImmichUploadPipeline {
         self.inFlightLimiter = DispatchSemaphore(value: immich.maxInFlight)
         self.hashLimiter = DispatchSemaphore(value: immich.hashConcurrency)
         self.uploadLimiter = DispatchSemaphore(value: immich.uploadConcurrency)
+        self.bulkCheckLimiter = DispatchSemaphore(value: immich.bulkCheckConcurrency)
     }
 
 	            func submitExistChecks(deviceAssetIds: [String]) {
@@ -3100,21 +3106,30 @@ private final class ImmichUploadPipeline {
 	    }
 
     private func maybeStartBulkCheck(force: Bool = false) {
-        guard !bulkCheckInProgress else { return }
-        guard !pendingBulkCheckFIFO.isEmpty else { return }
-        if !force, pendingBulkCheckFIFO.count < immich.bulkCheckBatchSize { return }
+        // Start multiple bulk checks in parallel if we have capacity and pending items
+        while activeBulkCheckCount < immich.bulkCheckConcurrency {
+            guard !pendingBulkCheckFIFO.isEmpty else { return }
+            if !force, pendingBulkCheckFIFO.count < immich.bulkCheckBatchSize { return }
 
-        bulkCheckInProgress = true
-        cancelBulkCheckFlushTimer()
-        let batchIds = Array(pendingBulkCheckFIFO.prefix(immich.bulkCheckBatchSize))
-        pendingBulkCheckFIFO.removeFirst(min(batchIds.count, pendingBulkCheckFIFO.count))
-        let batch: [(work: WorkItem, sha1: String)] = batchIds.compactMap { pendingBulkCheckById.removeValue(forKey: $0) }
+            activeBulkCheckCount += 1
+            cancelBulkCheckFlushTimer()
+            let batchIds = Array(pendingBulkCheckFIFO.prefix(immich.bulkCheckBatchSize))
+            pendingBulkCheckFIFO.removeFirst(min(batchIds.count, pendingBulkCheckFIFO.count))
+            let batch: [(work: WorkItem, sha1: String)] = batchIds.compactMap { pendingBulkCheckById.removeValue(forKey: $0) }
 
-        networkQueue.async { [weak self] in
+            startBulkCheckBatch(batch: batch)
+        }
+    }
+
+    private func startBulkCheckBatch(batch: [(work: WorkItem, sha1: String)]) {
+
+        bulkCheckLimiter.wait()
+        bulkCheckQueue.async { [weak self] in
             guard let self else { return }
             defer {
+                self.bulkCheckLimiter.signal()
                 self.stateQueue.async {
-                    self.bulkCheckInProgress = false
+                    self.activeBulkCheckCount -= 1
                     self.scheduleBulkCheckFlushIfNeeded()
                     self.maybeStartBulkCheck(force: false)
                 }
@@ -3169,7 +3184,7 @@ private final class ImmichUploadPipeline {
 
     private func scheduleBulkCheckFlushIfNeeded() {
         guard bulkCheckFlushTimer == nil else { return }
-        guard !bulkCheckInProgress else { return }
+        guard activeBulkCheckCount < immich.bulkCheckConcurrency else { return }
         guard !pendingBulkCheckFIFO.isEmpty else { return }
         if pendingBulkCheckFIFO.count >= immich.bulkCheckBatchSize { return }
 
